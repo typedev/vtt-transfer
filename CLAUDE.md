@@ -51,8 +51,10 @@ All code is in `src/vtt_transfer/`:
   edit the text, keeping its formatting.
   `blank_comments` lives here. xscale and fresh use it; hintbench builds its Control Program editor
   on it.
-- `fresh.py` — VTT sources for an unhinted static from Microsoft's templates (`templates/`, MIT, see
-  `templates/NOTICE.md`; keep the files verbatim): `prepare(font)` → compiled font + report. `measure.py`
+- `fresh.py` — VTT sources for an unhinted static or VF from Microsoft's templates (`templates/`, MIT, see
+  `templates/NOTICE.md`; keep the files verbatim): `prepare(font, heights=…)` → compiled font + report;
+  a VF's heights per gvar master go into `TSIC` (a varying CVT gets a value at every master: the
+  compiler drops a TSIC location without values from its model), checked against the compiled `cvar`. `measure.py`
   — heights and stems from the outlines, keyed by the template's CVT numbers (`measure`), or one CVT from
   chosen glyphs (`measure_height` / `measure_overshoot` / `measure_stem`, `default_glyphs`). Library only; driven by
   hintbench ("from scratch" projects).

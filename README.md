@@ -115,7 +115,7 @@ the remap finds them. Transferring source → target carries the hints over by e
 
 ## VTT sources from scratch (library)
 
-`vtt_transfer.fresh.prepare(font)` gives an unhinted static TrueType font VTT sources from Microsoft's
+`vtt_transfer.fresh.prepare(font)` gives an unhinted TrueType font (static or variable) VTT sources from Microsoft's
 templates (`src/vtt_transfer/templates/`, MIT, from microsoft/VisualTrueType — see `NOTICE.md`), as VTT's
 "Prepare Font" + "Control Program Only" would: glyf instructions and `fpgm`/`prep`/`cvt` dropped; the
 standard font program; the Control Program template with the values of `vtt_transfer.measure` written
@@ -126,10 +126,35 @@ character groups (TSI5) from `chargrp.txt` by Unicode, unencoded glyphs by their
 category; empty Talk, composites with `OFFSET[R]` assembly. The compiler generates the pre-program from
 the Control Program. Returns the compiled font and a report (measurements, group counts).
 
+A variable font gets all of that on its default master, and its heights measured at every master (the
+distinct peaks of its gvar tuples, `fresh.masters(font)`) written into `TSIC`, VTT's source for CVT
+variations, from which the compiler makes `cvar`. TSIC holds a CVT's value as written in the Control
+Program, so a relative (`~`) overshoot carries round − flat at the master; the prep adds the varied
+parent, and the VF at a master rasterizes as a static prepared from that master. VTT's compiler models
+every TSIC location that holds a value: a CVT missing there takes its default, but a location without
+values drops out of the model and is interpolated. So a CVT that varies carries a value at every master
+and one that does not vary carries none; a height not measured at a master is interpolated from the
+masters that have one (its overshoot is then measured against it). The report adds `axes`, `masters`
+(`loc` normalized, `design`), `tsic` (`{axes, masters: [{loc, values: {"cvt": value}}]}`), `cvar_check`
+(values the compiled `cvar` does not reproduce at a master; empty when all match) and, per height,
+`masters` (value, glyphs, `source`, the value written).
+
+Heights from elsewhere (e.g. the zones ttfautohint computes per master):
+`prepare(font, heights={location: {height: value}}, heights_source="ttfautohint")`. A location is `()`
+for the default master, a tuple of normalized coordinates in fvar order, or a tuple of `(tag, value)`
+pairs, and must be a master; a height is a CVT number or a name from `measure.HEIGHT_KEYS` (`cap
+height`, `cap baseline`, `cap overshoot`, `cap undershoot`, `ascender`, `x-height`, `x-height overshoot`,
+`lowercase baseline`, `lowercase undershoot`, `descender`, `descender undershoot`, `figure height`,
+`figure overshoot`, `figure baseline`, `figure undershoot`). Values are absolute font units, overshoots
+too (the round extreme): they are made relative to their parent, and a measured overshoot keeps its
+round height when only its parent is supplied. Supplied values are noted as `heights_source` in the
+Control Program and the report.
+
 `vtt_transfer.measure.measure(font)`: heights from the dominant cluster of reference glyph
 tops/bottoms (Latin + Cyrillic; overshoots relative to their height), stems from scanline ink runs, kept
 apart by group (UpperCase / LowerCase / Figure), direction and straight/round, keyed by the template's
-CVT numbers. Diagonal strokes per group (UC from A V W У, LC from v w y у, figures from 4 7) from legs
+CVT numbers; `measure(font, location={"wght": 1.0})` measures a VF's instance at normalized coordinates
+(after avar), `measure_heights` only the height slots. Diagonal strokes per group (UC from A V W У, LC from v w y у, figures from 4 7) from legs
 found between straight, nearly parallel outline edges: the first Diag slot gets the rectilinear width
 VTT's compiler gives a diagonal (RectilinearDistanceOfDiagonal: along X for a steep leg, along Y for a
 flat one, the larger end pair) — what Diagonal / DStroke take from the CVT; the template's spare second
@@ -139,7 +164,7 @@ slot ("… across") the thickness perpendicular to the edges, for a Link measure
 For re-measuring one CVT from glyphs the operator picks: `measure_height(font, glyphs, "top"|"bottom")`,
 `measure_overshoot(font, glyphs, side, parent_value)` (round − flat), `measure_stem(font, glyphs, axis,
 where, band=…)` and `measure_diagonal(font, glyphs, "rect"|"perp")` (`diagonal_legs(font, name)` lists
-a glyph's legs with their edges and both widths) take a string of characters (through the cmap) or a list of glyph names and return
+a glyph's legs with their edges and both widths) take a `location` as `measure` does, and a string of characters (through the cmap) or a list of glyph names and return
 `{value, samples, total, glyphs, values, missing}` (`values`: each glyph's samples, to spot the one that
 disagrees; an empty or unknown set gives `value` None). `measure_overshoot` counts only round extremes:
 glyphs whose extreme is a flat terminal or a corner (the tail of j or y in many designs), lies short of

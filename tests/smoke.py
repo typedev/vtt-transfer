@@ -3,7 +3,8 @@
 Builds a small unhinted TrueType font, gives it VTT sources with `fresh.prepare` and a bit of Talk,
 then runs vtt-transfer onto a new version (one glyph added, one outline moved) and vtt-ship on the
 result, and cuts a static out of a variable version with `cvar` (the instanced CVT must survive the
-transfer's compile). Run: `uv run python tests/smoke.py`. Exits non-zero on failure.
+transfer's compile), and gives VTT sources to an unhinted VF (heights per master into TSIC → cvar).
+Run: `uv run python tests/smoke.py`. Exits non-zero on failure.
 """
 from __future__ import annotations
 
@@ -105,6 +106,27 @@ def make_variable(font: TTFont) -> dict[int, int]:
     return deltas
 
 
+def build_vf() -> TTFont:
+    """A one-axis VF (wght 400–700) from two masters of `build`: the bold one 10 % taller (cap height
+    700 → 770, x-height 500 → 550, overshoots 10 → 11)."""
+    from fontTools import varLib
+    from fontTools.designspaceLib import DesignSpaceDocument
+
+    bold = build(new=False)
+    glyf = bold["glyf"]
+    for name in bold.getGlyphOrder():
+        g = glyf[name]
+        if g.numberOfContours > 0:
+            g.coordinates.transform(((1, 0), (0, 1.1)))
+            g.coordinates.toInt()
+            g.recalcBounds(glyf)
+    ds = DesignSpaceDocument()
+    ds.addAxisDescriptor(name="Weight", tag="wght", minimum=400, default=400, maximum=700)
+    for w, font in ((400, build(new=False)), (700, bold)):
+        ds.addSourceDescriptor(location={"Weight": w}, name=f"w{w}").font = font
+    return varLib.build(ds)[0]
+
+
 def check(cond, what):
     print(("ok   " if cond else "FAIL ") + what)
     if not cond:
@@ -150,6 +172,17 @@ def main() -> int:
         res = core.transfer(cut.source, cut.target, output=out)
         check(res.compiled, "cut static compiled")
         check(list(TTFont(out)["cvt "].values) == want, "instanced cvt survives the compile")
+
+        vf, report = fresh.prepare(build_vf())
+        check(report["tsic"]["masters"] == [{"loc": [1.0], "values": {"2": 770, "3": 11, "6": 550, "7": 11, "9": -11, "11": -11}}],
+              f"heights per master in the report: {report['tsic']}")
+        check("TSIC" in vf and "cvar" in vf, "TSIC written, cvar compiled")
+        check(report["cvar_check"] == [], f"cvar reproduces every master: {report['cvar_check']}")
+        cvt = list(vf["cvt "].values)
+        for v in vf["cvar"].variations:
+            for i, dv in enumerate(v.coordinates):
+                cvt[i] += dv or 0
+        check(cvt[2] == 770 and cvt[2] + cvt[3] == 781, f"cvar at the bold master: cap {cvt[2]}, round {cvt[2] + cvt[3]}")
     return 0
 
 

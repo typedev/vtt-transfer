@@ -8,6 +8,9 @@ LowerCase, Figure), direction and straight/round, because the template's CVTs ar
 
 Everything here is a measurement the operator confirms (shown as comments in the Control Program), not
 a decision: a slot without reference glyphs or without agreeing samples stays unmeasured.
+
+In a variable font every function measures the default master, or the instance at `location`
+(normalized coordinates after avar, as gvar's peaks: {"wght": 1.0}).
 """
 
 from __future__ import annotations
@@ -95,6 +98,8 @@ class Measured:
     total: int = 0                  # all samples taken
     glyphs: list[str] = field(default_factory=list)
     parent: int | None = None       # for round heights and the parent stems: the cvt it is relative to / derived from
+    source: str | None = None       # None: measured from the outlines; else where the value came from
+                                    # ("supplied" or the caller's label, "interpolated" between masters)
 
 
 def _flatten(glyphset, name: str) -> list[list[tuple[float, float]]]:
@@ -271,13 +276,14 @@ def diagonal_legs(font, name: str) -> list[dict]:
     return legs
 
 
-def measure_diagonal(font, glyphs, how: str = "rect", *, tol: float | None = None) -> dict:
+def measure_diagonal(font, glyphs, how: str = "rect", *, tol: float | None = None,
+                     location: dict | None = None) -> dict:
     """A diagonal stroke width from the legs of `glyphs` (see `diagonal_legs`): "rect" the width VTT's
     Diagonal / DStroke take from a CVT, "perp" the thickness across the edges; one sample per leg, the
     larger of its two end pairs (as VTT's ClassifyStroke). Returns the dict of `measure_height`."""
     if how not in ("rect", "perp"):
         raise ValueError(f"how must be 'rect' or 'perp', not {how!r}")
-    f = _font(font)
+    f = _font(font, location)
     vals, used, missing = [], [], []
     for name, _, given in f.resolve(glyphs):
         legs = diagonal_legs(f, name) if name is not None else []
@@ -334,8 +340,9 @@ def _cluster(values: list[float], tol: float) -> list[tuple[int, int]]:
 
 
 class _Font:
-    def __init__(self, font: TTFont):
-        self.gs = font.getGlyphSet()
+    def __init__(self, font: TTFont, location: dict | None = None):
+        self.location = dict(location) if location else None
+        self.gs = font.getGlyphSet(location=self.location, normalized=True) if self.location else font.getGlyphSet()
         self.cmap = font.getBestCmap() or {}
         self.upm = font["head"].unitsPerEm
         self.h_tol = max(4, round(self.upm * 0.005))
@@ -366,8 +373,12 @@ class _Font:
         return self._cache[name] or None
 
 
-def _font(font) -> _Font:
-    return font if isinstance(font, _Font) else _Font(font)
+def _font(font, location: dict | None = None) -> _Font:
+    if isinstance(font, _Font):
+        if location and location != font.location:
+            raise ValueError("a measured font object is bound to its own location")
+        return font
+    return _Font(font, location)
 
 
 def _result(vals: list[float], used: list[str], tol: float, missing: list[str]) -> dict:
@@ -397,19 +408,20 @@ def _extremes(f: _Font, glyphs, side: str):
     return used, ys, missing
 
 
-def measure_height(font, glyphs, side: str, *, tol: float | None = None) -> dict:
+def measure_height(font, glyphs, side: str, *, tol: float | None = None, location: dict | None = None) -> dict:
     """A height from the outline tops (side "top") or bottoms ("bottom") of `glyphs` (a str of
     characters, or glyph names): the dominant cluster of the extremes, as `measure` does.
 
     Returns {value, samples, total, glyphs, values, missing}; `values` maps each measured glyph to
     [its extreme], `missing` lists the entries without a glyph or an outline. Never raises on an empty
     or unknown set (value None, total 0)."""
-    f = _font(font)
+    f = _font(font, location)
     used, ys, missing = _extremes(f, glyphs, side)
     return _result([[y] for y in ys], used, f.h_tol if tol is None else tol, missing)
 
 
-def measure_overshoot(font, glyphs, side: str, parent_value: int | None, *, tol: float | None = None) -> dict:
+def measure_overshoot(font, glyphs, side: str, parent_value: int | None, *, tol: float | None = None,
+                      location: dict | None = None) -> dict:
     """A round height relative to its flat parent (`~ parent` in the template): the dominant cluster
     of the extremes of the round `glyphs`, as `measure_height`, minus `parent_value`.
 
@@ -419,7 +431,7 @@ def measure_overshoot(font, glyphs, side: str, parent_value: int | None, *, tol:
     These are listed in `dropped` ({glyph: "flat" | "short" | "far"}) and kept in `values`, which stay
     absolute; `glyphs` and `total` count the rest. value is None when nothing is left or the parent is
     unknown; `absolute` holds the round height itself."""
-    f = _font(font)
+    f = _font(font, location)
     used, ys, missing = _extremes(f, glyphs, side)
     beyond = 1 if side == "top" else -1
     dropped = {}
@@ -448,7 +460,7 @@ def _scan(contours, coord, axis):
 
 
 def measure_stem(font, glyphs, axis: str, where, *, band: tuple[float, float] | None = None,
-                 tol: float | None = None) -> dict:
+                 tol: float | None = None, location: dict | None = None) -> dict:
     """A stroke width from ink runs cut by scanlines through `glyphs` (a str of characters, or glyph
     names), as `measure` does for its STEMS.
 
@@ -459,7 +471,7 @@ def measure_stem(font, glyphs, axis: str, where, *, band: tuple[float, float] | 
     Runs outside (s_tol, 0.35 upm] are dropped. Returns the dict of `measure_height`."""
     if axis not in ("x", "y"):
         raise ValueError(f"axis must be 'x' or 'y', not {axis!r}")
-    f = _font(font)
+    f = _font(font, location)
     lo, hi = band if band is not None else (0, f.upm * 0.5)
     max_stem = f.upm * 0.35
     vals, used, missing = [], [], []
@@ -507,9 +519,26 @@ def default_glyphs(cvt: int) -> dict | None:
     return None
 
 
-def measure(font: TTFont) -> dict[int, Measured]:
-    """Heights and stems of a static font, keyed by the template's CVT numbers."""
-    f = _Font(font)
+# the height slots by name ("cap height", "x-height overshoot", …), for heights supplied from elsewhere
+HEIGHT_KEYS = {v[0]: k for k, v in (HEIGHTS | ROUND_HEIGHTS).items()}
+
+
+def height_cvt(key) -> int:
+    """The CVT of a height slot given by number (int or digits) or by name (HEIGHT_KEYS); ValueError if
+    it is not one of the height slots `measure` fills."""
+    if isinstance(key, str) and not key.strip().isdigit():
+        if key.strip() in HEIGHT_KEYS:
+            return HEIGHT_KEYS[key.strip()]
+        raise ValueError(f"unknown height {key!r} (known: {', '.join(HEIGHT_KEYS)})")
+    n = int(key)
+    if n not in HEIGHTS and n not in ROUND_HEIGHTS:
+        raise ValueError(f"cvt {n} is not a height slot (heights: {', '.join(map(str, sorted(HEIGHTS | ROUND_HEIGHTS)))})")
+    return n
+
+
+def measure_heights(font, *, location: dict | None = None) -> dict[int, Measured]:
+    """The height slots (HEIGHTS, then ROUND_HEIGHTS relative to their parent), as `measure` does."""
+    f = _font(font, location)
     out: dict[int, Measured] = {}
 
     def keep(cvt, what, m, parent=None):
@@ -519,6 +548,18 @@ def measure(font: TTFont) -> dict[int, Measured]:
         keep(cvt, what, measure_height(f, chars, "top" if top else "bottom"))
     for cvt, (what, chars, top, parent) in ROUND_HEIGHTS.items():
         keep(cvt, what, measure_overshoot(f, chars, "top" if top else "bottom", out[parent].value), parent)
+    return out
+
+
+def measure(font: TTFont, *, location: dict | None = None) -> dict[int, Measured]:
+    """Heights and stems of a static font (or of a VF's default master / instance at `location`), keyed
+    by the template's CVT numbers."""
+    f = _font(font, location)
+    out = measure_heights(f)
+
+    def keep(cvt, what, m, parent=None):
+        out[cvt] = Measured(cvt, what, m["value"], m["samples"], m["total"], m["glyphs"], parent)
+
     for cvt, (what, chars, axis, where, band) in STEMS.items():
         band_top = out[band].value or (f.upm * 0.7 if band == 2 else f.upm * 0.5)
         band_bot = out[_BASELINE[band]].value or 0
