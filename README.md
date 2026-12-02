@@ -124,7 +124,20 @@ into its CVT lines (`2: 690 /* cap height */ /* measured: H E F … (17/17) */`,
 above its break ppem);
 character groups (TSI5) from `chargrp.txt` by Unicode, unencoded glyphs by their base name, else by Unicode
 category; empty Talk, composites with `OFFSET[R]` assembly. The compiler generates the pre-program from
-the Control Program. Returns the compiled font and a report (measurements, group counts).
+the Control Program. Returns the compiled font and a report (measurements, group counts, and
+`not_measured`: the CVTs the Control Program carries as "not measured" placeholders, 0 or the template's
+value, as opposed to a height that really is 0 like the baselines).
+
+The Other group's heights (16 height, 17 overshoot, 18 baseline, 19 undershoot) are measured on the
+characters `chargrp.txt` puts in group Other (classic punctuation, currency and symbols; not the whole
+TSI5 group, where a run of like glyphs, e.g. circled digits, would outvote the rest): the dominant
+cluster of flat bottoms, of flat tops of the glyphs standing on the baseline, and of round extremes
+beyond them, accepted with at least 5 glyphs (3 for the round ones) and twice the next cluster. The
+ascender overshoot (1) is measured on round ascender tops (f ß ſ). A slot left unmeasured takes the value
+of a like slot (`measure.DERIVED`), as VTT's autohinter fills the Other group with the capitals': 16–19
+from 2, 3, 8, 9, and 1 from the x-height overshoot. The Control Program notes it as `as cap height (cvt 2)`, and the
+report gives `source: "derived"` and `like`. 17 and 19 are written relative to 16 and 18 with the cap
+overshoot's break ppem (`17: 8 ~ 16 @50`).
 
 A variable font gets all of that on its default master, and its heights measured at every master (the
 distinct peaks of its gvar tuples, `fresh.masters(font)`) written into `TSIC`, VTT's source for CVT
@@ -143,9 +156,10 @@ Heights from elsewhere (e.g. the zones ttfautohint computes per master):
 `prepare(font, heights={location: {height: value}}, heights_source="ttfautohint")`. A location is `()`
 for the default master, a tuple of normalized coordinates in fvar order, or a tuple of `(tag, value)`
 pairs, and must be a master; a height is a CVT number or a name from `measure.HEIGHT_KEYS` (`cap
-height`, `cap baseline`, `cap overshoot`, `cap undershoot`, `ascender`, `x-height`, `x-height overshoot`,
+height`, `cap baseline`, `cap overshoot`, `cap undershoot`, `ascender`, `ascender overshoot`, `x-height`, `x-height overshoot`,
 `lowercase baseline`, `lowercase undershoot`, `descender`, `descender undershoot`, `figure height`,
-`figure overshoot`, `figure baseline`, `figure undershoot`). Values are absolute font units, overshoots
+`figure overshoot`, `figure baseline`, `figure undershoot`, `Other height`, `Other overshoot`, `Other
+baseline`, `Other undershoot`). Values are absolute font units, overshoots
 too (the round extreme): they are made relative to their parent, and a measured overshoot keeps its
 round height when only its parent is supplied. Supplied values are noted as `heights_source` in the
 Control Program and the report.

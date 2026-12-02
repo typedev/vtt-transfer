@@ -680,16 +680,35 @@ def _comment(s: str) -> str:
 
 
 def set_cvt(text: str, n: int, *, value: int | None = None, ppem: int | None = None, deltas=None,
-            name: str | None = None, note: str | None = None) -> str:
+            name: str | None = None, note: str | None = None, inherit: tuple[str, int, int] | None = None) -> str:
     """CVT n with a new value (as written: relative for `~`), break ppem, deltas or comments; the rest
     of the text is unchanged. None keeps a field. deltas: [] removes them, else [(amount, ppems)] or
     [{kind, amount, ppems, color}] replace all of them (written as one Delta(…) per kind). name / note
-    replace or add the first / second comment on the CVT's line; note="" removes the second.
+    replace or add the first / second comment on the CVT's line; note="" removes the second. inherit:
+    (op, parent, break ppem) — op "=" or "~" — sets or replaces the inheritance (`~ 16 @50`); the parent
+    must be defined before CVT n. Not with `ppem`.
     Raises ControlError if CVT n is not defined (or ppem is given for a CVT without a parent)."""
     prog, spans = _parse(text)
     if n not in spans["cvts"]:
         raise ControlError(f"cvt {n} is not defined in the Control Program")
     sp = spans["cvts"][n]
+    if inherit is not None:     # a pass of its own: the other edits then find it in place
+        op, parent, at_ppem = inherit
+        if ppem is not None:
+            raise ControlError("give the break ppem in inherit, not in ppem")
+        if op not in ("=", "~"):
+            raise ControlError(f"inheritance is '=' or '~', not {op!r}")
+        if parent not in prog.cvts or prog.cvts[parent]["line"] > prog.cvts[n]["line"]:
+            raise ControlError(f"parent cvt {parent} must be defined before cvt {n}")
+        new = f" {op} {int(parent)} @{int(at_ppem)}"
+        if sp["inherit"]:
+            s0, e0 = sp["inherit"]
+            while s0 > 0 and text[s0 - 1] in " \t":
+                s0 -= 1
+        else:
+            s0 = e0 = sp["value"][1]
+        text = _splice(text, [(s0, e0, new)])
+        return set_cvt(text, n, value=value, deltas=deltas, name=name, note=note)
     edits = []
     if value is not None:
         edits.append((*sp["value"], str(int(value))))

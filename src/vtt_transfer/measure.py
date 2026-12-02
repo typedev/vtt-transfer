@@ -40,6 +40,8 @@ HEIGHTS = {
     12: ("figure baseline", "1247", False),
 }
 ROUND_HEIGHTS = {
+    # round ascender tops: few designs have them (f and ſ often end flat), else cvt 1 is derived (DERIVED)
+    1: ("ascender overshoot", "fßſ", True, 0),
     3: ("cap overshoot", "OCGQS" "ОСЭЮ", True, 2),
     9: ("cap undershoot", "OCGQS" "ОСЭЮ", False, 8),
     7: ("x-height overshoot", "oecs" "оесэ", True, 6),
@@ -48,6 +50,21 @@ ROUND_HEIGHTS = {
     5: ("figure overshoot", "0368", True, 4),
     13: ("figure undershoot", "0368", False, 12),
 }
+# The Other group (punctuation, symbols, currency…) has no reference characters of its own; its heights
+# are the dominant clusters of the characters the template's chargrp.txt puts in group Other (the
+# classic punctuation and symbols — not the whole TSI5 group, where a run of like glyphs such as 40
+# circled digits would outvote the rest): the baseline from flat bottoms, the height from the flat tops
+# of the glyphs standing on that baseline, the round ones from round extremes beyond them (within
+# MAX_OVERSHOOT). A cluster counts with at least MIN_OTHER glyphs (round ones MIN_OTHER_ROUND) and twice
+# as many as the next cluster.
+OTHER_HEIGHTS = {18: ("Other baseline", False), 16: ("Other height", True)}
+OTHER_ROUND = {17: ("Other overshoot", True, 16), 19: ("Other undershoot", False, 18)}
+MIN_OTHER, MIN_OTHER_ROUND = 5, 3
+# A height slot left unmeasured takes the value of a like slot, as VTT's autohinter fills the Other group
+# with the capitals': {cvt: like cvt}. Round slots copy the relative amount (cvt 1 the x-height
+# overshoot: the lowercase round overshoot).
+DERIVED = {16: 2, 17: 3, 18: 8, 19: 9, 1: 7}
+
 # Stem slots: cvt → (what, chars, axis of the scanline, scan positions, band cvt). `axis` "y" = a
 # horizontal scanline measuring an X (vertical) stroke; "x" = a vertical scanline at fractions of the
 # glyph's width measuring a Y (horizontal) stroke. Positions for "y" are fractions of the band height;
@@ -99,7 +116,9 @@ class Measured:
     glyphs: list[str] = field(default_factory=list)
     parent: int | None = None       # for round heights and the parent stems: the cvt it is relative to / derived from
     source: str | None = None       # None: measured from the outlines; else where the value came from
-                                    # ("supplied" or the caller's label, "interpolated" between masters)
+                                    # ("supplied" or the caller's label, "interpolated" between masters,
+                                    # "derived" from the like slot)
+    like: int | None = None         # for "derived": the cvt the value was taken from (DERIVED)
 
 
 def _flatten(glyphset, name: str) -> list[list[tuple[float, float]]]:
@@ -341,6 +360,7 @@ def _cluster(values: list[float], tol: float) -> list[tuple[int, int]]:
 
 class _Font:
     def __init__(self, font: TTFont, location: dict | None = None):
+        self.font = font
         self.location = dict(location) if location else None
         self.gs = font.getGlyphSet(location=self.location, normalized=True) if self.location else font.getGlyphSet()
         self.cmap = font.getBestCmap() or {}
@@ -519,8 +539,12 @@ def default_glyphs(cvt: int) -> dict | None:
     return None
 
 
-# the height slots by name ("cap height", "x-height overshoot", …), for heights supplied from elsewhere
-HEIGHT_KEYS = {v[0]: k for k, v in (HEIGHTS | ROUND_HEIGHTS).items()}
+# every height slot: cvt → (what, the cvt it is relative to or None)
+SLOTS = {**{c: (v[0], None) for c, v in HEIGHTS.items()}, **{c: (v[0], v[3]) for c, v in ROUND_HEIGHTS.items()},
+         **{c: (v[0], None) for c, v in OTHER_HEIGHTS.items()}, **{c: (v[0], v[2]) for c, v in OTHER_ROUND.items()}}
+# the height slots by name ("cap height", "x-height overshoot", "Other height"…), for heights supplied
+# from elsewhere
+HEIGHT_KEYS = {v[0]: k for k, v in SLOTS.items()}
 
 
 def height_cvt(key) -> int:
@@ -531,13 +555,97 @@ def height_cvt(key) -> int:
             return HEIGHT_KEYS[key.strip()]
         raise ValueError(f"unknown height {key!r} (known: {', '.join(HEIGHT_KEYS)})")
     n = int(key)
-    if n not in HEIGHTS and n not in ROUND_HEIGHTS:
-        raise ValueError(f"cvt {n} is not a height slot (heights: {', '.join(map(str, sorted(HEIGHTS | ROUND_HEIGHTS)))})")
+    if n not in SLOTS:
+        raise ValueError(f"cvt {n} is not a height slot (heights: {', '.join(map(str, sorted(SLOTS)))})")
     return n
 
 
-def measure_heights(font, *, location: dict | None = None) -> dict[int, Measured]:
-    """The height slots (HEIGHTS, then ROUND_HEIGHTS relative to their parent), as `measure` does."""
+def other_glyphs(font: TTFont) -> list[str]:
+    """The Other group's reference glyphs: those mapped to a character chargrp.txt puts in group Other."""
+    from .fresh import char_groups
+    by_code = char_groups()[0]
+    return sorted({n for c, n in (font.getBestCmap() or {}).items() if by_code.get(c) == "OTHER"})
+
+
+def _dominant(samples: list[tuple[float, str]], tol: float, least: int) -> tuple[int | None, list[str]]:
+    """(median, glyphs) of the largest single-linkage cluster of (y, glyph) samples; the median is None
+    unless the cluster has `least` samples and twice as many as the next one."""
+    if not samples:
+        return None, []
+    samples = sorted(samples)
+    groups = [[samples[0]]]
+    for sm in samples[1:]:
+        if sm[0] - groups[-1][-1][0] > tol:
+            groups.append([sm])
+        else:
+            groups[-1].append(sm)
+    groups.sort(key=len, reverse=True)
+    best = groups[0]
+    sound = len(best) >= least and (len(groups) == 1 or len(best) >= 2 * len(groups[1]))
+    return round(best[len(best) // 2][0]) if sound else None, [n for _, n in best]
+
+
+def measure_other(font, glyphs=None, *, location: dict | None = None,
+                  fallback: dict[int, int | None] | None = None) -> dict[int, Measured]:
+    """The Other group's heights (OTHER_HEIGHTS, OTHER_ROUND relative to their parent) from `glyphs`
+    (default `other_glyphs`). A slot without a sound cluster has value None, with the samples taken;
+    `derive` fills it. `fallback` {16: …, 18: …}: the height and baseline to measure from when the
+    group's own are not sound (`measure_heights` gives the capitals')."""
+    f = _font(font, location)
+    names = [n for n in (other_glyphs(f.font) if glyphs is None else glyphs) if f.contours(n)]
+    ext = {}
+    for n in names:
+        b = _bounds(f.contours(n))
+        ext[n] = (b[1], b[3], _round_extreme(f.gs, n, b[1]), _round_extreme(f.gs, n, b[3]))
+    band = f.upm * MAX_OVERSHOOT
+    out: dict[int, Measured] = {}
+
+    fallback = fallback or {}
+
+    def flat(cvt, samples):
+        value, members = _dominant(samples, f.h_tol, MIN_OTHER)
+        out[cvt] = Measured(cvt, OTHER_HEIGHTS[cvt][0], value, len(members), len(samples), members)
+
+    def rounded(cvt, top):
+        what, _, parent = OTHER_ROUND[cvt]
+        p = out[parent].value if out[parent].value is not None else fallback.get(parent)
+        if p is None:
+            out[cvt] = Measured(cvt, what, parent=parent)
+            return
+        sign = 1 if top else -1
+        samples = [(e[1] if top else e[0], n) for n, e in ext.items() if (e[3] if top else e[2])
+                   and 0 < ((e[1] if top else e[0]) - p) * sign <= band]
+        value, members = _dominant(samples, f.h_tol, MIN_OTHER_ROUND)
+        out[cvt] = Measured(cvt, what, None if value is None else value - p, len(members), len(samples), members,
+                            parent)
+
+    flat(18, [(e[0], n) for n, e in ext.items() if not e[2]])
+    base = next((v for v in (out[18].value, fallback.get(18)) if v is not None), 0)
+    flat(16, [(e[1], n) for n, e in ext.items() if not e[3] and base - band <= e[0] <= base + f.h_tol])
+    rounded(17, True)
+    rounded(19, False)
+    return out
+
+
+def derive(meas: dict[int, Measured]) -> dict[int, Measured]:
+    """Fills the DERIVED slots that are not measured (value None) or were derived before from their like
+    slot (source "derived", like: the cvt); a round slot takes the like slot's relative amount, and only
+    when its own parent has a value. Edits and returns `meas`."""
+    for cvt, like in DERIVED.items():
+        cur, src = meas.get(cvt), meas.get(like)
+        what, parent = SLOTS[cvt]
+        if parent is not None and (meas.get(parent) is None or meas[parent].value is None):
+            if cur is not None and cur.source == "derived":     # its height is gone: no overshoot on it
+                meas[cvt] = Measured(cvt, what, parent=parent)
+            continue
+        if (cur is None or cur.value is None or cur.source == "derived") and src is not None and src.value is not None:
+            meas[cvt] = Measured(cvt, what, src.value, parent=parent, source="derived", like=like)
+    return meas
+
+
+def measure_heights(font, *, location: dict | None = None, other: list[str] | None = None) -> dict[int, Measured]:
+    """The height slots (HEIGHTS, then ROUND_HEIGHTS relative to their parent, the Other group's from
+    the glyphs `other`, default `other_glyphs`), unmeasured DERIVED slots filled from their like slot."""
     f = _font(font, location)
     out: dict[int, Measured] = {}
 
@@ -548,14 +656,15 @@ def measure_heights(font, *, location: dict | None = None) -> dict[int, Measured
         keep(cvt, what, measure_height(f, chars, "top" if top else "bottom"))
     for cvt, (what, chars, top, parent) in ROUND_HEIGHTS.items():
         keep(cvt, what, measure_overshoot(f, chars, "top" if top else "bottom", out[parent].value), parent)
-    return out
+    out.update(measure_other(f, other, fallback={o: out[c].value for o, c in DERIVED.items() if o in OTHER_HEIGHTS}))
+    return derive(out)
 
 
-def measure(font: TTFont, *, location: dict | None = None) -> dict[int, Measured]:
+def measure(font: TTFont, *, location: dict | None = None, other: list[str] | None = None) -> dict[int, Measured]:
     """Heights and stems of a static font (or of a VF's default master / instance at `location`), keyed
-    by the template's CVT numbers."""
+    by the template's CVT numbers (`measure_heights` for `other`)."""
     f = _font(font, location)
-    out = measure_heights(f)
+    out = measure_heights(f, other=other)
 
     def keep(cvt, what, m, parent=None):
         out[cvt] = Measured(cvt, what, m["value"], m["samples"], m["total"], m["glyphs"], parent)

@@ -17,7 +17,7 @@ from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont
 from fontTools.ttLib.tables._g_l_y_f import Glyph, GlyphComponent
 
-from vtt_transfer import cli, core, fresh, ship, static
+from vtt_transfer import cli, control, core, fresh, ship, static
 
 UPM = 1000
 
@@ -136,7 +136,12 @@ def check(cond, what):
 def main() -> int:
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
-        old, _ = fresh.prepare(build(new=False))
+        old, report = fresh.prepare(build(new=False))
+        cvts = control.parse(old["TSI1"].extraPrograms["cvt"]).cvts
+        check((cvts[16]["value"], cvts[17]["value"], cvts[17]["op"], cvts[17]["parent"], cvts[17]["ppem"])
+              == (700, 10, "~", 16, cvts[3]["ppem"]), "Other height and overshoot as the capitals")
+        check(report["measured"]["16"]["source"] == "derived" and report["measured"]["16"]["like"] == 2
+              and 16 not in report["not_measured"] and 80 in report["not_measured"], "placeholders listed apart")
         talk = old["TSI3"].glyphPrograms
         talk["H"] = "YAnchor(1)\rYAnchor(0)\rXLink(0,4)\r"
         talk["x"] = "YAnchor(1)\rYAnchor(0)\r"
@@ -174,7 +179,8 @@ def main() -> int:
         check(list(TTFont(out)["cvt "].values) == want, "instanced cvt survives the compile")
 
         vf, report = fresh.prepare(build_vf())
-        check(report["tsic"]["masters"] == [{"loc": [1.0], "values": {"2": 770, "3": 11, "6": 550, "7": 11, "9": -11, "11": -11}}],
+        check(report["tsic"]["masters"] == [{"loc": [1.0], "values": {"2": 770, "3": 11, "6": 550, "7": 11, "9": -11, "11": -11,
+                                                                 "16": 770, "17": 11, "19": -11}}],
               f"heights per master in the report: {report['tsic']}")
         check("TSIC" in vf and "cvar" in vf, "TSIC written, cvar compiled")
         check(report["cvar_check"] == [], f"cvar reproduces every master: {report['cvar_check']}")

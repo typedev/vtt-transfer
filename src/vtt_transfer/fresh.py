@@ -102,10 +102,13 @@ def assign_groups(font: TTFont) -> dict[str, int]:
     return {name: GROUPS[of_name(name)] for name in font.getGlyphOrder()}
 
 
-# names of the template's height slots `measure` has no entry for; the other slots are named from
-# their attributes (`slot_name`)
+# names of the template's height slots, for a Control Program without `measure`'s entries for them; the
+# other slots are named from their attributes (`slot_name`)
 HEIGHT_NAMES = {1: "ascender overshoot", 16: "Other height", 17: "Other overshoot", 18: "Other baseline",
                 19: "Other undershoot"}
+# The template writes the Other group's round heights absolute (`17: 0`); measured or derived they are
+# relative to the Other height / baseline, with the capitals' form: {cvt: (parent, cvt whose break ppem)}
+RELATIVE_AS = {17: (16, 3), 19: (18, 9)}
 _GROUP_ABBR = {"UpperCase": "UC", "LowerCase": "LC", "Figure": "figure", "Other": "Other"}
 
 
@@ -125,13 +128,16 @@ def slot_name(n: int, cvt: dict) -> str | None:
     return f"{g} {what}".strip() if what else None
 
 
-def control_program(measured: dict[int, measure_mod.Measured]) -> str:
+def control_program(measured: dict[int, measure_mod.Measured], placeholders: set | None = None) -> str:
     """The Control Program template with the measured values in its CVTs and a name on every CVT: `2: 690
     /* cap height */ /* measured: H E F … (17/17) */`. The first comment is the CVT's name (viewers show
     it as the label), the second the evidence. CVTs inside comments (the template's examples) are not
     CVTs; slots that are not measured get 0 and "not measured", or, for a child of an "=" inheritance, its
 parent's value ("not measured, = cvt 68"), so the stroke keeps a width above the break ppem. The second slot of a pair the template
-    leaves for a variant (69 after 68, …) is named "2nd …"."""
+    leaves for a variant (69 after 68, …) is named "2nd …".
+    A derived value (`measure.DERIVED`) is noted "as <like slot> (cvt n)"; the Other group's round heights
+    get the inheritance of the capitals' (`17: 8 ~ 16 @50`). `placeholders`, if given, collects the
+    CVTs written as "not measured" (0 or the template's value, not a height of the font)."""
     src = template("cvttmpl.txt")
     defined = control.parse(src).cvts
     seen = set()
@@ -146,7 +152,10 @@ parent's value ("not measured, = cvt 68"), so the stroke keeps a width above the
         seen.add(name)
         if meas is not None and meas.value is not None:
             value = meas.value
-            if meas.source:
+            if meas.source == "derived":
+                like = measured.get(meas.like)
+                note = f"as {like.what if like else 'cvt'} (cvt {meas.like})"
+            elif meas.source:
                 note = meas.source
             elif meas.glyphs:
                 note = f"measured: {' '.join(meas.glyphs[:8])}{' …' if len(meas.glyphs) > 8 else ''} ({meas.samples}/{meas.total})"
@@ -157,8 +166,14 @@ parent's value ("not measured, = cvt 68"), so the stroke keeps a width above the
             value, note = written[cvt["parent"]], f"not measured, = cvt {cvt['parent']}"
         else:
             value, note = (None if meas is None else 0), "not measured"
+            if placeholders is not None:
+                placeholders.add(num)
         written[num] = value if value is not None else cvt["value"]
-        src = control.set_cvt(src, num, value=value, name=name, note=note)
+        inherit = None
+        if num in RELATIVE_AS and cvt["op"] is None and meas is not None and meas.value is not None:
+            parent, like = RELATIVE_AS[num]
+            inherit = ("~", parent, defined[like]["ppem"])
+        src = control.set_cvt(src, num, value=value, name=name, note=note, inherit=inherit)
     return src
 
 
@@ -239,29 +254,30 @@ def _supplied(heights, tags: list[str], locs: list[tuple[float, ...]]) -> dict[i
 def _apply_supplied(meas: dict[int, measure_mod.Measured], supplied: dict[int, int], source: str) -> dict:
     """The heights with the supplied absolute values in: flat slots replaced, round slots made relative to
     their parent (supplied or measured); a round slot not supplied keeps its measured round height, made
-    relative to a supplied parent."""
-    if not supplied:
-        return meas
+    relative to a supplied parent. Derived slots follow their (supplied) like slot. Returns a new dict."""
     out = dict(meas)
     for cvt, value in supplied.items():
-        if cvt in measure_mod.HEIGHTS:
-            out[cvt] = measure_mod.Measured(cvt, measure_mod.HEIGHTS[cvt][0], value, source=source)
-    for cvt, (what, _, _, parent) in measure_mod.ROUND_HEIGHTS.items():
-        old, old_parent, new_parent = meas.get(cvt), meas.get(parent), out[parent].value
+        what, parent = measure_mod.SLOTS[cvt]
+        if parent is None:
+            out[cvt] = measure_mod.Measured(cvt, what, value, source=source)
+    for cvt, (what, parent) in measure_mod.SLOTS.items():
+        if parent is None:
+            continue
+        old, old_parent, new_parent = meas.get(cvt), meas.get(parent), out[parent].value if parent in out else None
         if cvt in supplied:
             value = None if new_parent is None else supplied[cvt] - new_parent
             out[cvt] = measure_mod.Measured(cvt, what, value, parent=parent, source=source)
-        elif parent in supplied and old is not None and old.value is not None:
+        elif parent in supplied and old is not None and old.value is not None and old.source != "derived":
             absolute = old.value + old_parent.value if old_parent and old_parent.value is not None else None
             out[cvt] = replace(old, value=None if absolute is None or new_parent is None else absolute - new_parent)
-    return out
+    return measure_mod.derive(out)
 
 
-HEIGHT_CVTS = sorted(measure_mod.HEIGHTS | measure_mod.ROUND_HEIGHTS)
+HEIGHT_CVTS = sorted(measure_mod.SLOTS)
 
 
 def cvt_variations(font: TTFont, default: dict[int, measure_mod.Measured], supplied: dict[int, dict[int, int]],
-                   source: str) -> tuple[list[dict], list[dict[int, measure_mod.Measured]]]:
+                   source: str, other: list[str] | None = None) -> tuple[list[dict], list[dict[int, measure_mod.Measured]]]:
     """The heights at every master (measured, or supplied; missing ones interpolated). Returns (masters,
     [heights per master]); index 0 of the second list is the default master. A flat height missing at a
     master is interpolated first, then its overshoot is measured against it; what is still missing is
@@ -271,7 +287,8 @@ def cvt_variations(font: TTFont, default: dict[int, measure_mod.Measured], suppl
     locs = [{}] + ms
     per = [_apply_supplied({c: default[c] for c in HEIGHT_CVTS if c in default}, supplied.get(0, {}), source)]
     for i, loc in enumerate(ms, 1):
-        per.append(_apply_supplied(measure_mod.measure_heights(font, location=loc), supplied.get(i, {}), source))
+        per.append(_apply_supplied(measure_mod.measure_heights(font, location=loc, other=other),
+                                   supplied.get(i, {}), source))
 
     def fill(cvt):
         if cvt not in per[0] or per[0][cvt].value is None:
@@ -287,14 +304,19 @@ def cvt_variations(font: TTFont, default: dict[int, measure_mod.Measured], suppl
                 v = round(model.interpolateFromMasters(locs[i], values))
                 m[cvt] = measure_mod.Measured(cvt, base.what, v, parent=base.parent, source="interpolated")
 
-    for cvt in measure_mod.HEIGHTS:
-        fill(cvt)
-    for cvt, (what, chars, top, parent) in measure_mod.ROUND_HEIGHTS.items():
-        for i, m in enumerate(per[1:], 1):
-            if (m.get(cvt) is None or m[cvt].value is None) and m.get(parent) and m[parent].source == "interpolated":
-                r = measure_mod.measure_overshoot(font, chars, "top" if top else "bottom", m[parent].value,
-                                                  location=locs[i])
-                m[cvt] = measure_mod.Measured(cvt, what, r["value"], r["samples"], r["total"], r["glyphs"], parent)
+    for cvt, (_, parent) in measure_mod.SLOTS.items():
+        if parent is None:
+            fill(cvt)
+    for cvt, (what, parent) in measure_mod.SLOTS.items():
+        if parent is None:
+            continue
+        if cvt in measure_mod.ROUND_HEIGHTS:
+            _, chars, top, _ = measure_mod.ROUND_HEIGHTS[cvt]
+            for i, m in enumerate(per[1:], 1):
+                if (m.get(cvt) is None or m[cvt].value is None) and m.get(parent) and m[parent].source == "interpolated":
+                    r = measure_mod.measure_overshoot(font, chars, "top" if top else "bottom", m[parent].value,
+                                                      location=locs[i])
+                    m[cvt] = measure_mod.Measured(cvt, what, r["value"], r["samples"], r["total"], r["glyphs"], parent)
         fill(cvt)
     return ms, per
 
@@ -353,7 +375,7 @@ def tsic_table(doc: dict):
 def prepare(font: TTFont, measured: dict | None = None, *, heights: dict | None = None,
             heights_source: str = "supplied") -> tuple[TTFont, dict]:
     """VTT sources from the templates for an unhinted font, compiled. Returns the compiled font and a
-    report {measured, groups} (a variable font adds axes, masters and tsic, see below). The input font is
+    report {measured, groups, not_measured} (a variable font adds axes, masters and tsic, see below). The input font is
     changed in place (use a copy if you need it).
 
     `measured`: the default master's measurements (`measure.measure`), measured here when None.
@@ -364,6 +386,12 @@ def prepare(font: TTFont, measured: dict | None = None, *, heights: dict | None 
     "cap overshoot", "x-height", "lowercase undershoot"…); values are absolute font units, overshoots
     too (the round extreme, e.g. 712): they are made relative to their parent here. The Control Program
     notes them as `heights_source`.
+
+    `measured` in the report holds every height slot (and the stems `measure` takes): value None = not
+    measured; `source` None = measured from the outlines, "derived" = taken from the slot `like` (the
+    Other group's from the capitals', the ascender overshoot from the x-height overshoot), or the
+    supplied heights' label. `not_measured` lists the CVTs the Control Program carries as placeholders
+    ("not measured": 0 or the template's value, not a height or width of the font).
 
     Variable font: the report's `axes` are the fvar tags, `masters` [{loc: [normalized per axis], design:
     {tag: value}}] (the default not included), `tsic` the CVT variation document written into TSIC
@@ -376,12 +404,13 @@ def prepare(font: TTFont, measured: dict | None = None, *, heights: dict | None 
         raise FreshError("has_sources", "the font already has VTT sources")
     if "glyf" not in font:
         raise FreshError("no_glyf", "not a TrueType-flavoured font")
+    other = measure_mod.other_glyphs(font)
     if measured is None:
-        measured = measure_mod.measure(font)
+        measured = measure_mod.measure(font, other=other)
     tags = axis_tags(font)
     supplied = _supplied(heights, tags, [tuple(0.0 for _ in tags)] + [tuple(m.get(t, 0.0) for t in tags)
                                                                        for m in masters(font)])
-    ms, per = cvt_variations(font, measured, supplied, heights_source) if tags or supplied else ([], [{}])
+    ms, per = cvt_variations(font, measured, supplied, heights_source, other) if tags or supplied else ([], [{}])
     measured = dict(measured) | per[0]
     doc = tsic_doc(font, ms, per) if tags else None
 
@@ -397,7 +426,8 @@ def prepare(font: TTFont, measured: dict | None = None, *, heights: dict | None 
     groups = assign_groups(font)
     tsi1, tsi3, tsi5 = newTable("TSI1"), newTable("TSI3"), newTable("TSI5")
     tsi1.glyphPrograms = {n: composite_asm(font, n, gids) if glyf[n].isComposite() else "" for n in order}
-    tsi1.extraPrograms = {"fpgm": template("fpgmtmpl.txt"), "ppgm": "", "cvt": control_program(measured)}
+    placeholders: set[int] = set()
+    tsi1.extraPrograms = {"fpgm": template("fpgmtmpl.txt"), "ppgm": "", "cvt": control_program(measured, placeholders)}
     tsi3.glyphPrograms = {n: "" for n in order}
     tsi3.extraPrograms = {}
     tsi5.glyphGrouping = groups
@@ -412,7 +442,7 @@ def prepare(font: TTFont, measured: dict | None = None, *, heights: dict | None 
     c.compile_all()
     out = c.get_ttfont(vtt.StripLevel.STRIP_NOTHING)
     counts = Counter(GROUP_NAMES[g] for g in groups.values())
-    report = dict(measured=measure_mod.as_json(measured), groups=dict(counts))
+    report = dict(measured=measure_mod.as_json(measured), groups=dict(counts), not_measured=sorted(placeholders))
     if doc is not None:
         report.update(axes=tags, masters=[dict(loc=m["loc"], design=design_location(font, loc))
                                           for m, loc in zip(doc["masters"], ms)], tsic=doc,
@@ -425,7 +455,7 @@ def prepare(font: TTFont, measured: dict | None = None, *, heights: dict | None 
             for m, dm in zip(per[1:], doc["masters"]):
                 at = m.get(cvt)
                 info = {k: v for k, v in asdict(at).items() if k not in ("cvt", "what", "parent")} if at else \
-                    dict(value=None, samples=0, total=0, glyphs=[], source=None)
+                    dict(value=None, samples=0, total=0, glyphs=[], source=None, like=None)
                 info["tsic"] = dm["values"].get(str(cvt))
                 entry["masters"].append(info)
     return out, report
